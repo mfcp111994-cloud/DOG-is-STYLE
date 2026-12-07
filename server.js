@@ -1,224 +1,247 @@
-const { spawn } = require('node:child_process');
-const fs = require('node:fs');
-const http = require('node:http');
-const path = require('node:path');
+const http = require("http");
+const fs = require("fs");
+const path = require("path");
+const { execFile } = require("child_process");
 
 const PORT = Number(process.env.PORT) || 4173;
-const COBOL_PROGRAM = path.join(__dirname, 'backend', 'shop');
-const COBOL_FIX = 'Run npm run build:cobol. If cobc is missing, rebuild the Codespace container or install GnuCOBOL.';
-const contentTypes = {
-  '.css': 'text/css; charset=utf-8',
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
+const HOST = "0.0.0.0";
+const ROOT_DIR = __dirname;
+const COBOL_BIN = path.join(ROOT_DIR, "backend", "shop");
+const MAX_COBOL_BUFFER = 10 * 1024 * 1024; // 10 MB
+
+const MIME_TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".ico": "image/x-icon",
 };
 
-const startingProducts = [
-  { id: 'espresso-machine', name: 'Espresso machine', priceCents: 18500, stock: 8 },
-  { id: 'ceramic-mug', name: 'Ceramic mug', priceCents: 1250, stock: 12 },
-  { id: 'coffee-beans', name: 'Coffee beans', priceCents: 1600, stock: 20 },
-];
-let products = startingProducts.map((product) => ({ ...product }));
-let checkoutQueue = Promise.resolve();
-
-function sendJson(response, status, body) {
-  response.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
-  response.end(JSON.stringify(body));
+function formatPesosFromCentavos(centavos) {
+  const safeCentavos = Number.isFinite(Number(centavos)) ? Math.round(Number(centavos)) : 0;
+  const pesos = safeCentavos / 100;
+  return new Intl.NumberFormat("en-PH", {
+    style: "currency",
+    currency: "PHP",
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(pesos);
 }
 
-function runCobol(args = [], input = '') {
+function parseCobolJson(rawStdout) {
+  const trimmed = String(rawStdout || "").trim();
+  if (!trimmed) {
+    throw new Error("Empty output from COBOL backend.");
+  }
+
+  try {
+    return JSON.parse(trimmed);
+  } catch (_) {
+    const lines = trimmed
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      try {
+        return JSON.parse(lines[i]);
+      } catch (_) {
+        // Continue checking earlier lines
+      }
+    }
+
+    throw new Error(`Invalid JSON from COBOL backend: ${trimmed.slice(0, 200)}`);
+  }
+}
+
+function runCobolShop(args = [], stdinText = "") {
   return new Promise((resolve, reject) => {
-    const process = spawn(COBOL_PROGRAM, args, { stdio: ['pipe', 'pipe', 'pipe'] });
-    let stdout = '';
-    let stderr = '';
-
-    process.stdout.setEncoding('utf8');
-    process.stderr.setEncoding('utf8');
-    process.stdout.on('data', (chunk) => { stdout += chunk; });
-    process.stderr.on('data', (chunk) => { stderr += chunk; });
-    process.on('error', reject);
-    process.on('close', (code) => {
-      if (code === 0) {
-        resolve(stdout.trim());
-        return;
-      }
-      const error = new Error(stderr.trim() || `COBOL process exited with code ${code}.`);
-      error.stdout = stdout.trim();
-      reject(error);
-    });
-    process.stdin.end(input);
-  });
-}
-
-async function readJson(request) {
-  let body = '';
-  for await (const chunk of request) {
-    body += chunk;
-    if (body.length > 16_384) {
-      throw Object.assign(new Error('Request body is too large.'), { status: 413 });
-    }
-  }
-  try {
-    return JSON.parse(body);
-  } catch {
-    throw Object.assign(new Error('Request body must be valid JSON.'), { status: 400 });
-  }
-}
-
-function checkout(body) {
-  const operation = checkoutQueue.then(() => performCheckout(body));
-  checkoutQueue = operation.catch(() => {});
-  return operation;
-}
-
-function resetInventory() {
-  const operation = checkoutQueue.then(() => {
-    products = startingProducts.map((product) => ({ ...product }));
-    return products;
-  });
-  checkoutQueue = operation.catch(() => {});
-  return operation;
-}
-
-async function performCheckout(body) {
-  if (!body || !Array.isArray(body.items)) {
-    return { status: 400, body: { error: 'Send an items array to place an order.' } };
-  }
-
-  const quantities = new Map();
-  for (const item of body.items) {
-    if (!item || typeof item.id !== 'string' || !Number.isSafeInteger(item.quantity)) {
-      return { status: 400, body: { error: 'Each item needs a product id and an integer quantity.' } };
-    }
-    if (!products.some((product) => product.id === item.id)) {
-      return { status: 400, body: { error: `Unknown product: ${item.id}.` } };
-    }
-    if (quantities.has(item.id)) {
-      return { status: 400, body: { error: 'Each product may appear only once in an order.' } };
-    }
-    if (Math.abs(item.quantity) > 999_999) {
-      return { status: 400, body: { error: 'Quantity exceeds the COBOL order limit of 999999.' } };
-    }
-    quantities.set(item.id, item.quantity);
-  }
-
-  const orderItems = products.map((product) => ({
-    ...product,
-    quantity: quantities.get(product.id) || 0,
-  }));
-  const input = orderItems.map(({ quantity, priceCents, stock }) => {
-    const sign = quantity < 0 ? '-' : '+';
-    return `${sign}${String(Math.abs(quantity)).padStart(6, '0')}${String(priceCents).padStart(8, '0')}${String(stock).padStart(6, '0')}`;
-  }).join('\n') + '\n';
-
-  let output;
-  try {
-    output = await runCobol([], input);
-  } catch (error) {
-    return {
-      status: 503,
-      body: { error: 'The COBOL checkout program could not run.', detail: error.message, fix: COBOL_FIX },
-    };
-  }
-
-  if (output.startsWith('ERROR|')) {
-    return { status: 409, body: { error: output.slice('ERROR|'.length) } };
-  }
-
-  const result = /^OK\|(\d{6})\|(\d{6})\|(\d{6})\|(\d{15})$/.exec(output);
-  if (!result) {
-    return {
-      status: 502,
-      body: { error: 'COBOL returned an unexpected checkout result.', detail: output, fix: COBOL_FIX },
-    };
-  }
-
-  const newStocks = result.slice(1, 4).map(Number);
-  const totalCents = Number(result[4]);
-  if (orderItems.some((item, index) => newStocks[index] !== item.stock - item.quantity)) {
-    return { status: 502, body: { error: 'COBOL returned inconsistent stock values.' } };
-  }
-
-  products = products.map((product, index) => ({ ...product, stock: newStocks[index] }));
-  const receiptItems = orderItems
-    .filter((item) => item.quantity > 0)
-    .map((item) => ({
-      id: item.id,
-      name: item.name,
-      quantity: item.quantity,
-      priceCents: item.priceCents,
-      lineTotalCents: item.quantity * item.priceCents,
-    }));
-
-  return {
-    status: 200,
-    body: { items: receiptItems, products, totalCents },
-  };
-}
-
-async function handleApi(request, response, pathname) {
-  if (request.method === 'GET' && pathname === '/api/status') {
-    try {
-      const output = await runCobol(['--health']);
-      if (output === 'COBOL_READY') {
-        sendJson(response, 200, { api: 'connected', cobolConnected: true });
-        return;
-      }
-      sendJson(response, 503, { api: 'connected', cobolConnected: false, error: 'COBOL health check returned an unexpected response.', fix: COBOL_FIX });
-    } catch (error) {
-      sendJson(response, 503, { api: 'connected', cobolConnected: false, error: 'GnuCOBOL is not connected to the API.', detail: error.message, fix: COBOL_FIX });
-    }
-    return;
-  }
-
-  if (request.method === 'GET' && pathname === '/api/products') {
-    sendJson(response, 200, { products });
-    return;
-  }
-
-  if (request.method === 'POST' && pathname === '/api/checkout') {
-    try {
-      const result = await checkout(await readJson(request));
-      sendJson(response, result.status, result.body);
-    } catch (error) {
-      sendJson(response, error.status || 500, { error: error.message });
-    }
-    return;
-  }
-
-  if (request.method === 'POST' && pathname === '/api/reset') {
-    const resetProducts = await resetInventory();
-    sendJson(response, 200, { products: resetProducts });
-    return;
-  }
-
-  sendJson(response, 404, { error: 'API route not found.' });
-}
-
-const server = http.createServer(async (request, response) => {
-  const pathname = new URL(request.url, 'http://localhost').pathname;
-  if (pathname.startsWith('/api/')) {
-    await handleApi(request, response, pathname);
-    return;
-  }
-
-  const requestedPath = pathname === '/' ? '/index.html' : pathname;
-  const filePath = path.resolve(__dirname, `.${requestedPath}`);
-  if (!filePath.startsWith(`${__dirname}${path.sep}`)) {
-    response.writeHead(404);
-    response.end('Not found');
-    return;
-  }
-  fs.readFile(filePath, (error, contents) => {
-    if (error) {
-      response.writeHead(404);
-      response.end('Not found');
+    if (!fs.existsSync(COBOL_BIN)) {
+      reject(new Error("COBOL binary not found at backend/shop. Run `npm run build:cobol` first."));
       return;
     }
-    response.writeHead(200, { 'content-type': contentTypes[path.extname(filePath)] || 'application/octet-stream' });
-    response.end(contents);
+
+    const child = execFile(
+      COBOL_BIN,
+      args,
+      {
+        cwd: ROOT_DIR,
+        timeout: 15000,
+        maxBuffer: MAX_COBOL_BUFFER,
+      },
+      (error, stdout, stderr) => {
+        if (error) {
+          const detail = stderr && stderr.trim() ? stderr.trim() : error.message;
+          reject(new Error(detail));
+          return;
+        }
+        resolve({
+          stdout: stdout ? stdout.trim() : "",
+          stderr: stderr ? stderr.trim() : "",
+        });
+      }
+    );
+
+    if (child.stdin) {
+      if (stdinText) {
+        child.stdin.write(stdinText);
+      }
+      child.stdin.end();
+    }
   });
+}
+
+function sendJson(res, statusCode, payload) {
+  res.writeHead(statusCode, { "Content-Type": "application/json; charset=utf-8" });
+  res.end(JSON.stringify(payload));
+}
+
+function parseRequestBody(req) {
+  return new Promise((resolve, reject) => {
+    let raw = "";
+    req.on("data", (chunk) => {
+      raw += chunk.toString("utf8");
+      if (raw.length > 1e6) {
+        reject(new Error("Request body too large"));
+      }
+    });
+    req.on("end", () => {
+      if (!raw) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(raw));
+      } catch (_) {
+        reject(new Error("Invalid JSON payload"));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function serveStaticFile(req, res) {
+  const urlPath = (req.url || "/").split("?")[0];
+  const relativePath = urlPath === "/" ? "index.html" : urlPath.replace(/^\/+/, "");
+  const resolvedPath = path.resolve(ROOT_DIR, relativePath);
+
+  if (!resolvedPath.startsWith(ROOT_DIR + path.sep) && resolvedPath !== ROOT_DIR) {
+    res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("Forbidden");
+    return;
+  }
+
+  fs.stat(resolvedPath, (err, stats) => {
+    if (err || !stats.isFile()) {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Not found");
+      return;
+    }
+
+    const ext = path.extname(resolvedPath).toLowerCase();
+    const contentType = MIME_TYPES[ext] || "application/octet-stream";
+
+    res.writeHead(200, {
+      "Content-Type": contentType,
+      "Cache-Control": "no-store",
+    });
+    fs.createReadStream(resolvedPath).pipe(res);
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  const method = req.method || "GET";
+  const urlPath = (req.url || "/").split("?")[0];
+
+  try {
+    if (method === "GET" && urlPath === "/api/products") {
+      const result = await runCobolShop(["--list"]);
+      const parsed = parseCobolJson(result.stdout);
+      const products = Array.isArray(parsed.products) ? parsed.products : parsed;
+
+      const enriched = products.map((item) => {
+        const priceCentavos = Math.round(Number(item.priceCentavos ?? item.price_centavos ?? 0));
+        return {
+          ...item,
+          priceCentavos,
+          formattedPrice: formatPesosFromCentavos(priceCentavos),
+        };
+      });
+
+      sendJson(res, 200, {
+        brand: "DOG is STYLE",
+        currency: "PHP",
+        products: enriched,
+      });
+      return;
+    }
+
+    if (method === "POST" && urlPath === "/api/order") {
+      const body = await parseRequestBody(req);
+      const items = Array.isArray(body.items) ? body.items : [];
+
+      if (items.length === 0) {
+        sendJson(res, 400, { error: "Basket is empty." });
+        return;
+      }
+
+      const normalizedItems = items.map((entry) => ({
+        id: String(entry.id ?? entry.code ?? ""),
+        qty: Math.max(1, Math.floor(Number(entry.qty ?? entry.quantity ?? 1))),
+      }));
+
+      const result = await runCobolShop(["--order"], JSON.stringify({ items: normalizedItems }));
+      const cobolResult = parseCobolJson(result.stdout);
+
+      const subtotalCentavos = Math.round(
+        Number(cobolResult.subtotalCentavos ?? cobolResult.subtotal_centavos ?? cobolResult.totalCentavos ?? 0)
+      );
+      const totalCentavos = Math.round(
+        Number(cobolResult.totalCentavos ?? cobolResult.total_centavos ?? subtotalCentavos)
+      );
+
+      sendJson(res, 200, {
+        ...cobolResult,
+        brand: "DOG is STYLE",
+        currency: "PHP",
+        subtotalCentavos,
+        totalCentavos,
+        formattedSubtotal: formatPesosFromCentavos(subtotalCentavos),
+        formattedTotal: formatPesosFromCentavos(totalCentavos),
+      });
+      return;
+    }
+
+    if (method === "POST" && urlPath === "/api/reset-stock") {
+      const result = await runCobolShop(["--reset"]);
+      let cobolResult = {};
+      try {
+        cobolResult = parseCobolJson(result.stdout);
+      } catch (_) {
+        cobolResult = { ok: true };
+      }
+
+      sendJson(res, 200, {
+        ...cobolResult,
+        brand: "DOG is STYLE",
+        ok: true,
+      });
+      return;
+    }
+
+    serveStaticFile(req, res);
+  } catch (err) {
+    sendJson(res, 500, {
+      error: err && err.message ? err.message : "Internal server error",
+    });
+  }
 });
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`Corner Shop listening on http://0.0.0.0:${PORT}`);
+server.listen(PORT, HOST, () => {
+  console.log(`DOG is STYLE server listening on http://${HOST}:${PORT}`);
 });
