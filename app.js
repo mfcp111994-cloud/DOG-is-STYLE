@@ -58,6 +58,7 @@ function showMessage(text, isError = false) {
 
 async function loadProducts() {
   try {
+    await fetch("/api/reset-stock", { method: "POST" });
     const res = await fetch("/api/products", { cache: "no-store" });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
